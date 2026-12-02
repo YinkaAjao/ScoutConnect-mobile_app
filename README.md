@@ -25,8 +25,8 @@ young people, so privacy and safeguarding shape the whole design.
 |---|---|
 | Sign-in | Supabase Auth (email and password, Google). The server verifies the token and creates the profile on first sign-in. |
 | Coach: evaluations | Five-stage evaluation form with drafts, ratings (1-5) for technical, physical and coaching, and measurements (30m and 10m sprint, bleep level, height, weight, dominant foot). |
-| Coach: offline sync | SQLite on the device; automatic sync when the network returns; idempotent, per-item results. |
-| Coach: roster | Search, filter by position, edit and remove athletes, record **guardian consent**, view and edit match stats and achievements. |
+| Coach: offline sync | SQLite on the device; automatic sync when the network returns; idempotent, per-item results. Edits to the same athlete from two phones are resolved by a fixed rule (newer device timestamp wins) and the losing change is reported to its coach, never dropped silently. Every sync request is logged server-side. |
+| Coach: roster | Search, filter by position, edit and remove athletes, record **consent** (the athlete's own if 18 or over; a guardian's plus the player's own assent if under 18), view and edit match stats and achievements. |
 | Coach: club | Club details, membership approvals, **verification request** with documents, scout contact requests to answer. |
 | Scout: accreditation | Application with documents; browsing is locked until an administrator approves. |
 | Scout: discover | Compact athlete list, a filter and sort sheet (position, age band, verified clubs, overall rating, ball control, 30m sprint, evaluation type, recency, match stats) and removable filter chips. |
@@ -76,6 +76,7 @@ the two `package.json` files.
 ScoutConnect-mobile_app/
 ├── README.md
 ├── Assets/                       Figma mock-ups, style guide, database diagram
+├── supabase/setup.sql            Private storage buckets and upload policies (run once)
 ├── scoutconnect-backend/
 │   ├── server.js                 Composition root: builds the app, mounts routers, starts the server
 │   ├── config/                   database.js (Sequelize), supabase.js
@@ -93,8 +94,10 @@ ScoutConnect-mobile_app/
 │   │   ├── contactRequests.js    contact requests (scout side + club owner side)
 │   │   └── reports.js            reports about profiles + admin review, hide / unhide athlete
 │   ├── services/                 notifications.js, provisioning.js, scoutData.js
-│   ├── lib/                      Pure, unit-tested rules: auth, scouts (privacy rules), verification, profile,
-│   │                             reports, photos, emails, notify, membership, query
+│   ├── lib/                      Pure, unit-tested rules: auth, scouts (privacy rules), athletes (consent and
+│   │                             offline-conflict rules), verification, profile, reports, photos, emails, notify,
+│   │                             membership, query
+│   ├── scripts/seed-demo-users.js  Creates the demo coach, scout and administrator accounts
 │   ├── models/index.js           Sequelize models and associations
 │   └── test/                     Unit and route-level tests
 └── scoutconnect-frontend/
@@ -120,7 +123,7 @@ ScoutConnect-mobile_app/
 cd scoutconnect-backend
 npm install
 cp .env.example .env        # then fill in the values (Windows PowerShell: Copy-Item .env.example .env)
-npm start                   # nodemon server.js, listens on PORT (default 5000)
+npm start                   # node server.js, listens on PORT (default 5000). `npm run dev` restarts on file changes (nodemon).
 ```
 
 | Variable | Needed for |
@@ -128,13 +131,21 @@ npm start                   # nodemon server.js, listens on PORT (default 5000)
 | `DATABASE_URL` | PostgreSQL connection string (**required**). Tables are created on start. |
 | `SUPABASE_URL` | Project URL, used to fetch the signing keys that verify sign-in tokens |
 | `SUPABASE_JWT_SECRET` | Verifying tokens signed with the older HS256 method (optional if the project uses ES256) |
-| `JWT_SECRET` | Signing synced evaluations. Set a long random value. |
+| `JWT_SECRET` | Signing synced evaluations (**required**: the server refuses to start without it). Use a long random value, e.g. `openssl rand -hex 32`. |
 | `SUPABASE_SERVICE_ROLE_KEY` | Athlete photos: lets the server make short-lived signed links. Without it no photos show. |
 | `RESEND_API_KEY`, `MAIL_FROM` | Email notifications. Without them everything works but nobody is emailed. |
 | `ADMIN_NOTIFY_EMAIL` | Where administrator notifications are sent (comma separated) |
 | `PORT` | Listening port |
 
 Never commit `.env`; it is ignored by git.
+
+### Supabase setup (once, on a new project)
+
+1. **Authentication:** enable Email (and Google if you want Google sign-in). For a quick review, turn off "Confirm email" or use the demo accounts below, which are created already confirmed.
+2. **Storage:** open the SQL editor and run [`supabase/setup.sql`](supabase/setup.sql). It creates the two **private** buckets the app uses (`athlete-photos` and `verification-docs`) and lets each signed-in user upload only into a folder named after their own user id. Without this, photo and document uploads fail.
+3. **Keys:** copy the project URL, the JWT secret, the service role key and the database connection string into `scoutconnect-backend/.env`, and the project URL and *anon* key into `scoutconnect-frontend/.env`.
+
+The database tables are created automatically the first time the backend starts.
 
 ### Mobile app
 
@@ -157,11 +168,26 @@ module is missing in Expo Go, create a development build with `npx expo run:andr
 | Scout | Register in the app, then apply for accreditation on the Discover tab |
 | Administrator | In the Supabase dashboard, open the user and set `app_metadata` to `{"role": "admin"}` |
 
+**Demo accounts for reviewers.** With the backend `.env` filled in (it needs `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`), run this once against a test project:
+
+```bash
+cd scoutconnect-backend
+npm run seed:demo
+```
+
+| Account | Email | Password |
+|---|---|---|
+| Coach (owns "Demo Academy") | `demo.coach@scoutconnect.test` | `ScoutDemo#2026` |
+| Scout | `demo.scout@scoutconnect.test` | `ScoutDemo#2026` |
+| Administrator | `demo.admin@scoutconnect.test` | `ScoutDemo#2026` |
+
+Suggested walkthrough: (1) sign in as the coach, add an evaluation for a new player, and sync; (2) in the roster, open **Edit** on that player and record consent (an adult consents for themselves; for an under-18 enter a guardian and confirm the player's assent) so the player becomes visible to scouts; (3) sign in as the scout and apply for accreditation; (4) sign in as the administrator and approve the scout; (5) sign back in as the scout to browse, shortlist and request contact.
+
 ## 5. Testing
 
 ```bash
-cd scoutconnect-backend  && npm test    # 120 tests
-cd scoutconnect-frontend && npm test    # 50 tests
+cd scoutconnect-backend  && npm test    # unit + route-level tests (the runner prints the totals)
+cd scoutconnect-frontend && npm test    # 56 unit tests
 cd scoutconnect-frontend && npx tsc --noEmit    # type check
 ```
 
@@ -170,7 +196,9 @@ cd scoutconnect-frontend && npx tsc --noEmit    # type check
   content.
 * **Route-level (integration) tests** call the real Express app over HTTP with in-memory stand-ins for the database
   models. They check authentication, role and membership gating, idempotent sync, accreditation, consent-gated search,
-  contact-request cooldowns and the release of identity and contact details only after acceptance.
+  contact-request cooldowns and the release of identity and contact details only after acceptance. They also cover
+  the rules added after the final defence: adult versus under-18 consent and assent, refusing an edit made from stale
+  data (409), the same result for two offline edits in either sync order, and the per-request sync log.
 
 ## 6. Design decisions and technical highlights
 
@@ -191,7 +219,9 @@ providers are created by factories (`createNotifier`, `createPhotoSigner`) and s
 |---|---|---|
 | Records created offline must not be duplicated or lost when the connection drops mid-sync | Each record carries a device-generated `clientId`; the server confirms duplicates, commits each item in its own transaction and reports skipped items instead of dropping them | `routes/sync.js`, `database.ts` |
 | Matching an offline record to the right athlete | Server id first (survives renames), then normalised name plus date of birth | `routes/sync.js: resolveAthlete` |
-| Showing children's data safely | Consent gate with a grace period, masked name, age instead of date of birth, height and weight and club contact only after the club accepts | `lib/scouts.js` |
+| Showing children's data safely | Consent gate with no grace period (an adult's own consent, or for under-18s a guardian's consent plus the player's assent), masked name, age instead of date of birth, height and weight and club contact only after the club accepts | `lib/scouts.js`, `lib/athletes.js` |
+| Two phones edit the same athlete offline | Every athlete carries a `version`; an edit sent with an old version is refused with 409 and the latest data. For synced offline edits the newer device timestamp wins (ties go to the larger `clientId`), so the result is the same whichever phone syncs first, and the losing change is reported back | `lib/athletes.js: resolveProfileChange`, `routes/roster.js`, `routes/sync.js` |
+| Proving offline reliability from real use | One `SyncLog` row per sync request: device, number of records, how long the oldest waited on the phone, created / duplicate / skipped / conflict counts | `routes/sync.js`, `models/index.js` |
 | "Under N" and age bands | Date-of-birth cutoff calculation, including the 29 February case | `lib/scouts.js: dobCutoffForUnder` |
 | Ratings from old and new evaluations | Pillar scores normalised to one scale; unrated pillars stay empty instead of being guessed | `src/lib/ratings.ts` |
 | Filters that run on the phone but results come in pages | Keep loading pages until enough athletes match | `src/app/scout/index.tsx` and `src/lib/discoverFilters.ts` |
@@ -200,8 +230,8 @@ providers are created by factories (`createNotifier`, `createPhotoSigner`) and s
 | Repeated pestering | 30-day cooldown after a decline plus a daily request limit | `routes/contactRequests.js`, `lib/scouts.js` |
 
 **Security and privacy.** Sign-in tokens are verified locally against the project's published keys with the issuer
-pinned; administrator status can only come from `app_metadata`, which users cannot edit; athletes are hidden from scouts until a guardian's consent
-is recorded; photos are private and served as one-hour signed links; scouts need administrator approval; every
+pinned; administrator status can only come from `app_metadata`, which users cannot edit; athletes are hidden from scouts until consent is
+recorded (their own if 18 or over; a guardian's plus the player's own assent if under 18); photos are private and served as one-hour signed links; scouts need administrator approval; every
 scout search is logged and the log is pruned after 90 days; secrets are read from environment variables only.
 
 ## 7. Deployment
@@ -212,10 +242,26 @@ scout search is logged and the log is pruned after 90 days; secrets are read fro
 * **Android build:** `npx eas-cli@latest build -p android --profile preview` from `scoutconnect-frontend` (needs an
   `eas.json` whose preview profile sets `"android": { "buildType": "apk" }`).
 
-## 8. Scope notes and known limitations
+## 8. Changes made after the final defence
+
+| Panel feedback | Change in the code |
+|---|---|
+| Concurrent offline edits from two devices can silently overwrite a player's position | `Player.version` with a compare-and-set update (409 on a stale edit); a deterministic newer-timestamp rule for synced edits; losing changes returned in a `conflicts` list and shown to the coach; unique index on club + name + date of birth |
+| Consent asks a guardian for adults, records no assent from minors, and leaves profiles visible while consent is pending | Age decides the route: adults consent for themselves, under-18s need a guardian and their own assent (`consentType`, `assentStatus`); the 3-day grace period is removed; older profiles are hidden until consent is recorded again; changing a date of birth across 18 clears consent |
+| "Zero offline data loss" rested on 70 controlled records | Every sync request is logged (`SyncLog`: device, queue time, created / duplicate / skipped / conflict counts) so match-day behaviour can be shown from real data |
+| Hard-coded fallback signing key | `JWT_SECRET` is required; the server will not start without it |
+
+## 9. Scope notes and known limitations
 
 * Email notifications switch on only when the key is configured; everything else works without
   it.
+* Conflict handling compares device clocks. A phone with a wrong clock can win or lose a conflict it should not;
+  the server reports the lost change so the coach can re-apply it.
+* Consent is checked when it is recorded and again on every scout request, but the app does not yet prompt for fresh
+  consent when a player turns 18. Changing a date of birth across the 18 line does clear the consent on file.
+* Existing athletes created before the consent rules changed are hidden from scouts until a coach records consent again
+  (done automatically on server start).
+* The usability pilot covered coach-side capture only; scouts have not yet been tested with the app.
 * The signature stored with each synced evaluation is created on the server but there is not yet an endpoint that
   verifies it.
 * The app targets phones (Android and iOS through Expo); the web build is not a supported target.

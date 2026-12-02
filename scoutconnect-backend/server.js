@@ -10,6 +10,7 @@ const { sequelize, Player, ScoutAccessLog } = require('./models');
 const { createNotifier } = require('./lib/notify');
 const { createPhotoSigner } = require('./lib/photos');
 const scouts = require('./lib/scouts');
+const athletes = require('./lib/athletes');
 const { SUPABASE_URL } = require('./config/supabase');
 
 const app = express();
@@ -54,6 +55,10 @@ app.use((err, req, res, next) => {
 
 // Only start listening when run directly, so tests can import the app without a database.
 if (require.main === module) {
+  if (!process.env.JWT_SECRET) {
+    console.error('JWT_SECRET is not set. It signs coach evaluations, so the server will not start without it.');
+    process.exit(1);
+  }
   const PORT = process.env.PORT || 5000;
   sequelize.sync({ alter: true }).then(async () => {
     console.log('PostgreSQL Database synced.');
@@ -69,10 +74,16 @@ if (require.main === module) {
     setInterval(pruneLog, 24 * 60 * 60 * 1000).unref();
 
     try {
-      const covered = await scouts.backfillConsentGrace(Player);
-      if (covered) console.log(`Consent grace period started for ${covered} existing athlete(s).`);
+      const reset = await athletes.migrateLegacyConsent(Player);
+      if (reset) console.log(`${reset} athlete(s) have no consent on record under the current rules and are hidden from scouts until a coach records it.`);
     } catch (error) {
-      console.error('Could not start the consent grace period:', error.message);
+      console.error('Could not apply the consent migration:', error.message);
+    }
+    try {
+      const filled = await athletes.backfillNameKeys(sequelize);
+      if (filled) console.log(`Filled the duplicate-check key for ${filled} existing athlete(s).`);
+    } catch (error) {
+      console.error('Could not fill the duplicate-check key (are there two athletes with the same name and date of birth in one club?):', error.message);
     }
     app.listen(PORT, () => console.log(`ScoutConnect API running on port ${PORT}`));
   });

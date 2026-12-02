@@ -5,7 +5,6 @@ const { normaliseName } = require('./profile');
 const { validateSubmission } = require('./verification');
 
 const ORG_TYPES = ['Club recruiter', 'Independent scout', 'Agent', 'Academy', 'Federation / league', 'Other'];
-const CONSENT_GRACE_DAYS = 3;
 const CONTACT_COOLDOWN_DAYS = 30; // after a club declines, the same scout must wait before asking again about that athlete
 const ACCESS_LOG_RETENTION_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -41,19 +40,20 @@ function dobCutoffForUnder(years, now = new Date()) {
 }
 
 /**
- * Scouts see an athlete only with a guardian's consent on record (or while the grace period for older records runs),
- * and never while an administrator has hidden them, for example after a serious report.
+ * Scouts see an athlete only when consent is on record (the athlete's own if they are an adult, a guardian's if not) and,
+ * for a minor, the athlete's own assent too. There is no grace period. Never while an administrator has hidden them.
  */
-function isVisibleToScouts(player, now = new Date()) {
+const ASSENT_OK = ['Recorded', 'NotRequired'];
+function isVisibleToScouts(player) {
   if (player.scoutHidden) return false;
-  if (player.consentStatus === 'Recorded') return true;
-  return Boolean(player.consentGraceUntil) && new Date(player.consentGraceUntil) > now;
+  return player.consentStatus === 'Recorded' && ASSENT_OK.includes(player.assentStatus);
 }
 
 /** The same rule as a database condition. */
-const visibleToScoutsWhere = (now = new Date()) => ({
+const visibleToScoutsWhere = () => ({
   [Op.and]: [
-    { [Op.or]: [{ consentStatus: 'Recorded' }, { consentGraceUntil: { [Op.gt]: now } }] },
+    { consentStatus: 'Recorded' },
+    { assentStatus: { [Op.in]: ASSENT_OK } },
     { [Op.or]: [{ scoutHidden: false }, { scoutHidden: null }] }
   ]
 });
@@ -169,26 +169,13 @@ function validateAccreditation(body, userId) {
   };
 }
 
-/**
- * One-time cover for athletes that existed before consent was required: they stay visible for a few days so coaches
- * can record consent. Only rows with no consent status and no grace date are touched, so running it on every start is safe,
- * and athletes created afterwards (status 'Missing') never get a grace period.
- */
-async function backfillConsentGrace(Player, { now = new Date(), days = CONSENT_GRACE_DAYS } = {}) {
-  const [count] = await Player.update(
-    { consentGraceUntil: new Date(now.getTime() + days * DAY_MS) },
-    { where: { consentStatus: null, consentGraceUntil: null } }
-  );
-  return count;
-}
-
 /** Deletes search-log rows older than the retention period. Returns how many were removed. */
 async function pruneAccessLog(ScoutAccessLog, { now = new Date(), days = ACCESS_LOG_RETENTION_DAYS } = {}) {
   return ScoutAccessLog.destroy({ where: { createdAt: { [Op.lt]: new Date(now.getTime() - days * DAY_MS) } } });
 }
 
 module.exports = {
-  ORG_TYPES, CONSENT_GRACE_DAYS, CONTACT_COOLDOWN_DAYS, ACCESS_LOG_RETENTION_DAYS, contactCooldownEnds, pruneAccessLog,
+  ORG_TYPES, CONTACT_COOLDOWN_DAYS, ACCESS_LOG_RETENTION_DAYS, contactCooldownEnds, pruneAccessLog,
   publicName, ageFromDob, dobCutoffForUnder, isVisibleToScouts, visibleToScoutsWhere,
-  toScoutAthlete, scoutBody, validateAccreditation, backfillConsentGrace
+  toScoutAthlete, scoutBody, validateAccreditation
 };

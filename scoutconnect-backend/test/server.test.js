@@ -6,6 +6,7 @@ const jwt = require('jsonwebtoken');
 const { Op } = require('sequelize');
 
 process.env.SUPABASE_JWT_SECRET = 'test-secret';
+process.env.JWT_SECRET = 'test-signing-secret';
 
 const state = {};
 const resetState = () => {
@@ -28,6 +29,7 @@ const resetState = () => {
     contactRequests: [],
     accessLogs: [],
     flags: [],
+    syncLogs: [],
   });
 };
 resetState();
@@ -88,7 +90,13 @@ const fakeModels = () => {
       findAndCountAll: async (options) => { state.lastPlayerQuery = options; return { count: state.playerRows.length, rows: state.playerRows }; },
       count: async () => state.athleteCount,
       findByPk: async (id) => state.athletes.get(id) || null,
-      update: async (values, { where }) => { const athlete = state.athletes.get(where.id); if (athlete) Object.assign(athlete, values); return [athlete ? 1 : 0]; },
+      update: async (values, { where }) => {
+        const athlete = state.athletes.get(where.id);
+        // Like the real compare-and-set: nothing is written when the version in the condition is out of date.
+        if (!athlete || (where.version !== undefined && (athlete.version || 1) !== where.version)) return [0];
+        Object.assign(athlete, values);
+        return [1];
+      },
       findOne: async ({ where }) => {
         if (where.id) {
           const athlete = state.athletes.get(where.id);
@@ -98,6 +106,7 @@ const fakeModels = () => {
       },
       create: async (values) => { state.lastCreatedPlayer = values; return record({ id: 'new-athlete', updatedAt: new Date(0), ...values }); },
     },
+    SyncLog: { create: async (values) => { state.syncLogs.push(values); return values; } },
     Evaluation: withClientIds('evaluations'),
     MatchStat: withClientIds('matchStats'),
     Achievement: withClientIds('achievements'),
@@ -304,6 +313,75 @@ test('a pending coach cannot sync', async () => {
   const res = await call('POST', '/api/sync', { as: token('p'), body: { records: [] } });
   assert.equal(res.status, 403);
   assert.equal(res.body.code, 'MEMBERSHIP_PENDING');
+});
+
+test('two devices that edited a position offline give the same result whichever syncs first', async () => {
+  const sync = (as, clientId, position, timestamp) => call('POST', '/api/sync', {
+    as, body: { deviceId: clientId, records: [{ id: 1, clientId, playerId: 'ath-1', position, sprintSpeed: 4, dribblingScore: 3, timestamp }] },
+  });
+  const earlier = ['dev-a', 'Defender', '2026-05-01T10:00:00Z'];
+  const later = ['dev-b', 'Midfielder', '2026-05-01T10:05:00Z'];
+
+  for (const order of [[earlier, later], [later, earlier]]) {
+    resetState();
+    const as = addActiveCoach();
+    state.athletes.set('ath-1', record({ id: 'ath-1', name: 'Jean Paul', currentClubId: 'club-1', position: 'Forward', version: 1 }));
+    const results = [];
+    for (const change of order) results.push(await sync(as, ...change));
+
+    assert.equal(state.athletes.get('ath-1').position, 'Midfielder', 'the later device timestamp always wins');
+    // The losing change is reported back to its device instead of being dropped silently.
+    const conflictResponses = results.filter((r) => r.body.conflicts.length);
+    assert.equal(conflictResponses.length, order[0] === earlier ? 0 : 1);
+    if (conflictResponses.length) {
+      assert.equal(conflictResponses[0].body.conflicts[0].field, 'position');
+      assert.equal(conflictResponses[0].body.conflicts[0].kept, 'Midfielder');
+      assert.equal(conflictResponses[0].body.conflicts[0].discarded, 'Defender');
+      assert.equal(conflictResponses[0].body.summary.conflicts, 1);
+    }
+    assert.equal(state.created.evaluations.length, 2); // both evaluations are stored either way
+  }
+});
+
+test('a synced edit that changes nothing, or has no position, is not a conflict', async () => {
+  const as = addActiveCoach();
+  state.athletes.set('ath-1', record({ id: 'ath-1', name: 'Jean Paul', currentClubId: 'club-1', position: 'Forward', version: 1, profileChangedAt: new Date('2026-05-02') }));
+  const res = await call('POST', '/api/sync', {
+    as,
+    body: { records: [
+      { id: 1, clientId: 'same', playerId: 'ath-1', position: 'Forward', sprintSpeed: 4, dribblingScore: 3, timestamp: '2026-05-01T00:00:00Z' },
+      { id: 2, clientId: 'nopos', playerId: 'ath-1', sprintSpeed: 4, dribblingScore: 3, timestamp: '2026-05-01T00:00:00Z' },
+    ] },
+  });
+  assert.deepEqual(res.body.conflicts, []);
+  assert.equal(state.athletes.get('ath-1').position, 'Forward');
+});
+
+test('every sync request is logged, so reliability claims can rest on real match-day data', async () => {
+  const as = addActiveCoach();
+  state.clientIds.evaluations.add('dup');
+  await call('POST', '/api/sync', {
+    as,
+    body: {
+      deviceId: 'phone-1',
+      records: [
+        { id: 1, clientId: 'fresh', playerName: 'Jean Paul', dateOfBirth: '2008-05-01', sprintSpeed: 4, dribblingScore: 3, timestamp: '2026-01-01T00:00:00Z' },
+        { id: 2, clientId: 'dup', playerName: 'Jean Paul', dateOfBirth: '2008-05-01', timestamp: '2026-01-02T00:00:00Z' },
+      ],
+      matchStats: [{ id: 3, clientId: 'm1', playerName: 'Nobody Here', dateOfBirth: '2008-05-01', competition: 'League' }],
+    },
+  });
+  assert.equal(state.syncLogs.length, 1);
+  const log = state.syncLogs[0];
+  assert.equal(log.deviceId, 'phone-1');
+  assert.equal(log.userId, 'coach-1');
+  assert.equal(log.received, 3);
+  assert.equal(log.created, 1);
+  assert.equal(log.duplicates, 1);
+  assert.equal(log.skipped, 1);
+  assert.deepEqual(log.skippedReasons, { athlete_not_found: 1 });
+  assert.equal(log.oldestQueuedAt.toISOString(), '2026-01-01T00:00:00.000Z');
+  assert.ok(log.maxQueueSeconds > 0);
 });
 
 // ---------------- verification review ----------------
@@ -619,7 +697,7 @@ test('evaluations come back oldest to newest whatever order the database used', 
 });
 
 test('shortlist entries also get their evaluations sorted', async () => {
-  state.shortlistRows = [{ id: 's1', Player: { id: 'p1', name: 'A B', consentStatus: 'Recorded', Evaluations: [evaluation('b', '2026-05-01'), evaluation('a', '2026-04-01')] } }];
+  state.shortlistRows = [{ id: 's1', Player: { id: 'p1', name: 'A B', consentStatus: 'Recorded', assentStatus: 'Recorded', Evaluations: [evaluation('b', '2026-05-01'), evaluation('a', '2026-04-01')] } }];
   const res = await call('GET', '/api/shortlist', { as: scoutToken() });
   assert.equal(res.status, 200);
   assert.deepEqual(res.body[0].Player.Evaluations.map((e) => e.id), ['a', 'b']);
@@ -639,7 +717,7 @@ const scoutsLib = require('../lib/scouts');
 const visibleAthlete = (overrides = {}) =>
   record({
     id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', profilePhoto: 'https://x/p.jpg',
-    currentClubId: 'club-1', consentStatus: 'Recorded', ...overrides,
+    currentClubId: 'club-1', consentStatus: 'Recorded', assentStatus: 'Recorded', ...overrides,
   });
 
 const scoutApplication = (userId, extra = {}) => ({
@@ -769,7 +847,7 @@ test('a rejected scout can apply again', async () => {
 test('scouts receive minimised athletes, and every search is logged', async () => {
   state.playerRows = [record({
     id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', profilePhoto: 'https://x/p.jpg',
-    consentStatus: 'Recorded', consentGuardian: 'Parent Name',
+    consentStatus: 'Recorded', assentStatus: 'Recorded', consentGuardian: 'Parent Name',
     Club: { name: 'Stars FC', isVerified: true, contactEmail: 'info@stars.rw', contactPhone: '+250788000000' },
     Evaluations: [], MatchStats: [], Achievements: [],
   })];
@@ -792,8 +870,9 @@ test('searches only include athletes with consent, support "under N", whitelist 
   assert.equal(query.limit, 20);
 
   const conditions = query.where[Op.and];
-  const [consentRule, hiddenRule] = conditions[0][Op.and];
-  assert.ok(consentRule[Op.or], 'the consent rule must always be applied');
+  const [consentRule, assentRule, hiddenRule] = conditions[0][Op.and];
+  assert.deepEqual(consentRule, { consentStatus: 'Recorded' }, 'the consent rule must always be applied');
+  assert.deepEqual(assentRule.assentStatus[Op.in], ['Recorded', 'NotRequired']); // minors need their own assent too
   assert.deepEqual(hiddenRule[Op.or], [{ scoutHidden: false }, { scoutHidden: null }]); // and athletes an admin hid stay hidden
   const age = conditions.find((c) => c.dateOfBirth);
   assert.equal(age.dateOfBirth[Op.gt], scoutsLib.dobCutoffForUnder(15));
@@ -816,11 +895,13 @@ test('a scout can open an athlete only while consent allows it', async () => {
   assert.equal(ok.body.dateOfBirth, undefined);
   assert.equal(state.accessLogs.at(-1).route, 'player-detail');
 
-  state.athletes.set('ath-2', visibleAthlete({ id: 'ath-2', consentStatus: null, consentGraceUntil: new Date(Date.now() + 86400000) }));
-  assert.equal((await call('GET', '/api/players/ath-2', { as: scoutToken() })).status, 200); // grace period running
+  // There is no grace period any more: consent not recorded means hidden, however old the profile is.
+  state.athletes.set('ath-2', visibleAthlete({ id: 'ath-2', consentStatus: null, assentStatus: null }));
+  assert.equal((await call('GET', '/api/players/ath-2', { as: scoutToken() })).status, 404);
 
-  state.athletes.set('ath-3', visibleAthlete({ id: 'ath-3', consentStatus: null, consentGraceUntil: new Date(Date.now() - 1000) }));
-  assert.equal((await call('GET', '/api/players/ath-3', { as: scoutToken() })).status, 404); // grace period over
+  // A guardian's consent without the child's assent is not enough.
+  state.athletes.set('ath-3', visibleAthlete({ id: 'ath-3', consentStatus: 'Recorded', assentStatus: 'Missing' }));
+  assert.equal((await call('GET', '/api/players/ath-3', { as: scoutToken() })).status, 404);
 });
 
 test('the shortlist only accepts available athletes, and keeps a placeholder when consent lapses', async () => {
@@ -858,26 +939,80 @@ test('a scout can edit the note on their own shortlist entry, and the athlete de
   assert.equal((await call('PATCH', '/api/shortlist/nope', { as, body: { notes: 'x' } })).status, 404);
 });
 
-test('coaches record guardian consent, which needs a guardian name, and can withdraw it', async () => {
+test('an adult records their own consent: no guardian is asked for', async () => {
   const as = addActiveCoach();
-  const athlete = visibleAthlete({ consentStatus: 'Missing' });
+  const athlete = visibleAthlete({ dateOfBirth: '1999-03-04', consentStatus: 'Missing', assentStatus: 'Missing', version: 1 });
   state.athletes.set('ath-1', athlete);
-  const put = (body) => call('PUT', '/api/club/players/ath-1', { as, body });
 
-  const noName = await put({ consent: true });
+  const res = await call('PUT', '/api/club/players/ath-1', { as, body: { consent: true, version: 1 } });
+  assert.equal(res.status, 200);
+  assert.equal(athlete.consentStatus, 'Recorded');
+  assert.equal(athlete.consentType, 'Self');
+  assert.equal(athlete.consentGuardian, null);
+  assert.equal(athlete.assentStatus, 'NotRequired');
+  assert.equal(scoutsLib.isVisibleToScouts(athlete), true);
+});
+
+test('a minor needs a guardian name AND their own assent, and consent can be withdrawn', async () => {
+  const as = addActiveCoach();
+  const athlete = visibleAthlete({ consentStatus: 'Missing', assentStatus: 'Missing', version: 1 }); // born 2011: under 18
+  state.athletes.set('ath-1', athlete);
+  const put = (body) => call('PUT', '/api/club/players/ath-1', { as, body: { version: athlete.version, ...body } });
+
+  const noName = await put({ consent: true, assent: true });
   assert.equal(noName.status, 400);
   assert.match(noName.body.error, /guardian/);
+
+  const noAssent = await put({ consent: true, guardianName: 'Marie Uwase' });
+  assert.equal(noAssent.status, 400);
+  assert.match(noAssent.body.error, /assent/);
   assert.equal(athlete.consentStatus, 'Missing');
 
-  assert.equal((await put({ consent: true, guardianName: '  Marie   Uwase ' })).status, 200);
+  assert.equal((await put({ consent: true, guardianName: '  Marie   Uwase ', assent: true })).status, 200);
   assert.equal(athlete.consentStatus, 'Recorded');
+  assert.equal(athlete.consentType, 'Guardian');
   assert.equal(athlete.consentGuardian, 'Marie Uwase');
   assert.equal(athlete.consentRecordedBy, 'coach-1');
-  assert.equal(athlete.consentGraceUntil, null);
+  assert.equal(athlete.assentStatus, 'Recorded');
+  assert.ok(athlete.assentRecordedAt);
+  assert.equal(scoutsLib.isVisibleToScouts(athlete), true);
 
   assert.equal((await put({ consent: false })).status, 200);
   assert.equal(athlete.consentStatus, 'Missing');
+  assert.equal(athlete.assentStatus, 'Missing');
   assert.equal(athlete.consentGuardian, null);
+  assert.equal(scoutsLib.isVisibleToScouts(athlete), false);
+});
+
+test('changing a date of birth across the 18 line clears the consent on file', async () => {
+  const as = addActiveCoach();
+  const athlete = visibleAthlete({ dateOfBirth: '2011-10-30', consentStatus: 'Recorded', consentType: 'Guardian', assentStatus: 'Recorded', version: 1 });
+  state.athletes.set('ath-1', athlete);
+  const res = await call('PUT', '/api/club/players/ath-1', { as, body: { dateOfBirth: '1999-10-30', version: 1 } });
+  assert.equal(res.status, 200);
+  assert.equal(athlete.consentStatus, 'Missing');
+  assert.equal(scoutsLib.isVisibleToScouts(athlete), false);
+});
+
+test('an edit made from stale data is refused with 409 and nothing is overwritten', async () => {
+  const as = addActiveCoach();
+  const athlete = visibleAthlete({ position: 'Center Back', version: 3 });
+  state.athletes.set('ath-1', athlete);
+
+  const noVersion = await call('PUT', '/api/club/players/ath-1', { as, body: { position: 'Winger' } });
+  assert.equal(noVersion.status, 400);
+  assert.equal(noVersion.body.code, 'VERSION_REQUIRED');
+
+  const stale = await call('PUT', '/api/club/players/ath-1', { as, body: { position: 'Winger', version: 2 } });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.code, 'VERSION_CONFLICT');
+  assert.equal(athlete.position, 'Center Back');
+  assert.equal(athlete.version, 3);
+
+  const fresh = await call('PUT', '/api/club/players/ath-1', { as, body: { position: 'Winger', version: 3 } });
+  assert.equal(fresh.status, 200);
+  assert.equal(athlete.position, 'Winger');
+  assert.equal(athlete.version, 4); // every accepted change bumps the version
 });
 
 test('athletes created by a sync start without consent, so scouts cannot see them yet', async () => {
@@ -887,6 +1022,8 @@ test('athletes created by a sync start without consent, so scouts cannot see the
     body: { records: [{ id: 1, clientId: 'c-new', playerName: 'New Kid', dateOfBirth: '2010-05-05', sprintSpeed: 4, dribblingScore: 3, timestamp: '2026-01-01T00:00:00Z' }] },
   });
   assert.equal(state.lastCreatedPlayer.consentStatus, 'Missing');
+  assert.equal(state.lastCreatedPlayer.assentStatus, 'Missing');
+  assert.equal(state.lastCreatedPlayer.nameKey, 'new kid');
   assert.equal(scoutsLib.isVisibleToScouts(state.lastCreatedPlayer), false);
 });
 
@@ -978,7 +1115,7 @@ test('the club owner answers requests; identity and contact details are released
   assert.equal(revealed.body[0].club.contactPhone, '+250788000000');
   assert.equal(revealed.body[0].responseNote, 'Call after 5pm');
 
-  state.playerRows = [record({ id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', consentStatus: 'Recorded', Club: { name: 'Stars FC', isVerified: true, contactEmail: 'info@stars.rw', contactPhone: '+250788000000' }, Evaluations: [] })];
+  state.playerRows = [record({ id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', consentStatus: 'Recorded', assentStatus: 'Recorded', Club: { name: 'Stars FC', isVerified: true, contactEmail: 'info@stars.rw', contactPhone: '+250788000000' }, Evaluations: [] })];
   const search = await call('GET', '/api/players', { as: scoutAs });
   assert.equal(search.body.players[0].displayName, 'Jean Paul Mugisha'); // the search honours the accepted request too
   assert.equal(search.body.players[0].Club.contactEmail, 'info@stars.rw');
@@ -1026,7 +1163,7 @@ const noPhotoKey = () => { app.locals.photos = { enabled: false, sign: async () 
 
 test('photos reach scouts only as short-lived signed links, never as the stored path', async () => {
   useFakePhotos();
-  state.playerRows = [record({ id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', profilePhoto: 'u1/pic.jpg', consentStatus: 'Recorded', Evaluations: [] })];
+  state.playerRows = [record({ id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', profilePhoto: 'u1/pic.jpg', consentStatus: 'Recorded', assentStatus: 'Recorded', Evaluations: [] })];
   const search = await call('GET', '/api/players', { as: scoutToken() });
   assert.equal(search.body.players[0].profilePhoto, 'https://signed.example/u1/pic.jpg?token=T');
 
@@ -1042,7 +1179,7 @@ test('photos reach scouts only as short-lived signed links, never as the stored 
 
 test('the shortlist and the request list carry signed photo links too', async () => {
   useFakePhotos();
-  state.shortlistRows = [{ id: 's1', notes: null, Player: { id: 'ath-1', name: 'Jean Paul Mugisha', consentStatus: 'Recorded', profilePhoto: 'u1/pic.jpg', Evaluations: [] } }];
+  state.shortlistRows = [{ id: 's1', notes: null, Player: { id: 'ath-1', name: 'Jean Paul Mugisha', consentStatus: 'Recorded', assentStatus: 'Recorded', profilePhoto: 'u1/pic.jpg', Evaluations: [] } }];
   const shortlist = await call('GET', '/api/shortlist', { as: scoutToken() });
   assert.equal(shortlist.body[0].Player.profilePhoto, 'https://signed.example/u1/pic.jpg?token=T');
 
@@ -1103,7 +1240,7 @@ test('after a decline a scout waits 30 days before asking again, then may ask', 
   assert.ok(days > 24 && days < 26, 'about 25 days remain, got ' + days);
   assert.equal(state.contactRequests.length, 1); // nothing was created
 
-  state.playerRows = [record({ id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', consentStatus: 'Recorded', Evaluations: [] })];
+  state.playerRows = [record({ id: 'ath-1', name: 'Jean Paul Mugisha', dateOfBirth: '2011-10-30', position: 'Center Back', consentStatus: 'Recorded', assentStatus: 'Recorded', Evaluations: [] })];
   const search = await call('GET', '/api/players', { as });
   assert.ok(search.body.players[0].contactRequest.canRequestAgainAt, 'the app is told when it may ask again');
 

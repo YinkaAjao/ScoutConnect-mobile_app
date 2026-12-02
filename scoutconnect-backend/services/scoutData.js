@@ -5,7 +5,7 @@ const { ContactRequest, ScoutAccessLog } = require('../models');
 
 // Columns a scout may be sent; everything else on these tables stays on the server.
 
-const SCOUT_PLAYER_ATTRIBUTES = ['id', 'name', 'dateOfBirth', 'position', 'profilePhoto', 'currentClubId', 'consentStatus', 'consentGraceUntil', 'scoutHidden'];
+const SCOUT_PLAYER_ATTRIBUTES = ['id', 'name', 'dateOfBirth', 'position', 'profilePhoto', 'currentClubId', 'consentStatus', 'assentStatus', 'scoutHidden'];
 const SCOUT_EVALUATION_ATTRIBUTES = ['id', 'createdAt', 'evalType', 'sprintSpeed', 'dribblingScore', 'overallRating', 'checklistData'];
 const SCOUT_CLUB_ATTRIBUTES = ['id', 'name', 'isVerified', 'standingStatus', 'trustScore', 'contactEmail', 'contactPhone'];
 

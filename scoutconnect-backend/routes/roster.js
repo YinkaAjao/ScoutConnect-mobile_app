@@ -6,6 +6,7 @@ const { sequelize, Player, Evaluation, MatchStat, Achievement, Shortlist, Flag, 
 const { normaliseName, isValidDob } = require('../lib/profile');
 const { escapeLike, byLowerName, csv, toInt } = require('../lib/query');
 const { authenticateToken, requireActiveCoach } = require('../middleware/auth');
+const { nameKeyOf, consentUpdates, consentNoLongerFits, isUniqueConflict } = require('../lib/athletes');
 
 const router = express.Router();
 
@@ -30,9 +31,12 @@ router.get('/club/players', authenticateToken, requireActiveCoach, async (req, r
         { model: Achievement, attributes: ['id'] }
       ]
     });
-    // Athletes without a recorded guardian consent (whole club, not just this page): hidden from scouts once any grace period ends.
+    // Athletes still hidden from scouts because consent (or, for under-18s, assent) is not on record: whole club, not just this page.
     const needsConsent = await Player.count({
-      where: { currentClubId: req.user.clubId, [Op.or]: [{ consentStatus: null }, { consentStatus: { [Op.ne]: 'Recorded' } }] }
+      where: {
+        currentClubId: req.user.clubId,
+        [Op.or]: [{ consentStatus: null }, { consentStatus: { [Op.ne]: 'Recorded' } }, { assentStatus: null }, { assentStatus: 'Missing' }]
+      }
     });
 
     res.status(200).json({ players: rows, totalItems: count, totalPages: Math.ceil(count / limit), currentPage: page, needsConsent });
@@ -57,12 +61,19 @@ router.get('/club/roster', authenticateToken, requireActiveCoach, async (req, re
 });
 
 router.put('/club/players/:id', authenticateToken, requireActiveCoach, async (req, res) => {
-  const { name, dateOfBirth, position, consent, guardianName } = req.body;
+  const { name, dateOfBirth, position, consent, guardianName, assent, version } = req.body;
   const updates = {};
+
+  // The edit must say which version of the athlete it was made from; a stale edit is refused, never merged silently.
+  const expectedVersion = toInt(version, { min: 1 });
+  if (expectedVersion === null) {
+    return res.status(400).json({ error: 'Reload this athlete before saving so edits from two devices cannot overwrite each other.', code: 'VERSION_REQUIRED' });
+  }
 
   if (name !== undefined) {
     if (!normaliseName(name)) return res.status(400).json({ error: 'Athlete name cannot be empty.' });
     updates.name = normaliseName(name);
+    updates.nameKey = nameKeyOf(name);
   }
   if (dateOfBirth !== undefined) {
     if (!isValidDob(dateOfBirth)) return res.status(400).json({ error: 'Date of birth must be a valid date (YYYY-MM-DD).' });
@@ -72,36 +83,55 @@ router.put('/club/players/:id', authenticateToken, requireActiveCoach, async (re
     if (!normaliseName(position)) return res.status(400).json({ error: 'Position cannot be empty.' });
     updates.position = normaliseName(position);
   }
-  if (consent !== undefined) {
-    if (consent === true || consent === 'true') {
-      const guardian = normaliseName(guardianName);
-      if (!guardian) return res.status(400).json({ error: "Enter the parent or guardian's name to record consent." });
-      Object.assign(updates, {
-        consentStatus: 'Recorded', consentGuardian: guardian.slice(0, 120), consentRecordedAt: new Date(),
-        consentRecordedBy: req.user.id, consentGraceUntil: null
-      });
-    } else {
-      // Withdrawing consent hides the athlete from scouts straight away (the grace period is cleared too).
-      Object.assign(updates, {
-        consentStatus: 'Missing', consentGuardian: null, consentRecordedAt: null, consentRecordedBy: null, consentGraceUntil: null
-      });
-    }
-  }
 
   try {
     const player = await Player.findOne({ where: { id: req.params.id, currentClubId: req.user.clubId } });
     if (!player) return res.status(404).json({ error: 'Athlete not found in your roster.' });
 
+    const currentVersion = player.version || 1;
+    const staleResponse = (current) => res.status(409).json({
+      error: 'This athlete was changed on another device while you were editing. Their latest details are shown; please review and save again.',
+      code: 'VERSION_CONFLICT', player: current
+    });
+    if (expectedVersion !== currentVersion) return staleResponse(player);
+
     const nextName = updates.name ?? player.name;
     const nextDob = updates.dateOfBirth ?? player.dateOfBirth;
+
+    // Consent follows the athlete's age: adults consent for themselves; under-18s need a guardian AND their own assent.
+    if (consent !== undefined) {
+      const result = consentUpdates(
+        { dateOfBirth: nextDob, consent: consent === true || consent === 'true', guardianName, assent: assent === true || assent === 'true' },
+        { userId: req.user.id }
+      );
+      if (result.error) return res.status(400).json({ error: result.error, code: 'CONSENT_INVALID' });
+      Object.assign(updates, result.updates);
+    } else if (updates.dateOfBirth && consentNoLongerFits(player.dateOfBirth, nextDob)) {
+      // The new date of birth moves the athlete across the 18 line, so the consent on file no longer fits.
+      Object.assign(updates, consentUpdates({ consent: false }, { userId: req.user.id }).updates);
+    }
+
     const clash = await Player.findOne({
       where: { [Op.and]: [byLowerName(nextName), { dateOfBirth: nextDob, currentClubId: req.user.clubId, id: { [Op.ne]: player.id } }] }
     });
     if (clash) return res.status(409).json({ error: 'An athlete with that name and date of birth is already on your roster.' });
 
-    await player.update(updates);
-    res.status(200).json({ player });
+    if (updates.position && updates.position !== player.position) {
+      updates.profileChangedAt = new Date();
+      updates.profileChangedBy = `edit:${req.user.id}`;
+    }
+
+    // Atomic compare-and-set: this only writes if nobody else has changed the athlete since `expectedVersion`.
+    const [changed] = await Player.update(
+      { ...updates, version: currentVersion + 1 },
+      { where: { id: player.id, currentClubId: req.user.clubId, version: expectedVersion } }
+    );
+    const latest = await Player.findOne({ where: { id: player.id, currentClubId: req.user.clubId } });
+    if (!changed) return staleResponse(latest);
+
+    res.status(200).json({ player: latest });
   } catch (error) {
+    if (isUniqueConflict(error)) return res.status(409).json({ error: 'An athlete with that name and date of birth is already on your roster.' });
     console.error('Athlete update error:', error);
     res.status(500).json({ error: 'Failed to update athlete.' });
   }

@@ -19,9 +19,11 @@ interface Player {
   name: string;
   position: string;
   dateOfBirth: string;
+  version?: number;
   consentStatus?: string | null;
+  consentType?: string | null;
   consentGuardian?: string | null;
-  consentGraceUntil?: string | null;
+  assentStatus?: string | null;
   MatchStats?: MatchStat[];
   Achievements?: Achievement[];
 }
@@ -45,7 +47,7 @@ export default function MyPlayersScreen() {
   const styles = useMemo(() => makeStyles(Colors), [Colors]);
   const [roster, setRoster] = useState<Player[]>([]);
   const [totalItems, setTotalItems] = useState(0);
-  const [needsConsent, setNeedsConsent] = useState(0); // athletes without guardian consent (whole club)
+  const [needsConsent, setNeedsConsent] = useState(0); // athletes still hidden because consent or assent is missing (whole club)
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -190,7 +192,7 @@ export default function MyPlayersScreen() {
         <View style={styles.consentBanner} accessibilityRole="alert">
           <Ionicons name="shield-checkmark-outline" size={16} color={Colors.warnText} />
           <Text style={styles.consentBannerText}>
-            {needsConsent} athlete{needsConsent === 1 ? ' needs' : 's need'} parent or guardian consent before scouts can see {needsConsent === 1 ? 'them' : 'them'}. Open an athlete's Edit screen to record it.
+            {needsConsent} athlete{needsConsent === 1 ? ' needs' : 's need'} consent recorded before scouts can see them: their own if they are 18 or over, or a parent or guardian's plus the player's agreement if they are under 18. Open an athlete's Edit screen to record it.
           </Text>
         </View>
       )}

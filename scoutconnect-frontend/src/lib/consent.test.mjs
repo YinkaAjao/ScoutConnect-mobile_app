@@ -1,35 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { consentBadge } from './consent.ts';
+import { consentBadge, isMinorDob } from './consent.ts';
 
-const NOW = new Date('2026-10-29T12:00:00Z').getTime();
-
-test('recorded consent is shown as fine and visible', () => {
-  assert.deepEqual(consentBadge({ consentStatus: 'Recorded' }, NOW), { label: 'Guardian consent recorded', tone: 'ok', visibleToScouts: true });
+test('a minor with guardian consent and their own assent is shown as fine and visible', () => {
+  assert.deepEqual(
+    consentBadge({ consentStatus: 'Recorded', consentType: 'Guardian', assentStatus: 'Recorded' }),
+    { label: 'Guardian consent and player assent recorded', tone: 'ok', visibleToScouts: true },
+  );
 });
 
-test('a running grace period warns and counts the days left, rounding up', () => {
-  const inThreeDays = new Date(NOW + 3 * 86400000 - 1000).toISOString();
-  const badge = consentBadge({ consentStatus: null, consentGraceUntil: inThreeDays }, NOW);
-  assert.equal(badge.tone, 'warn');
-  assert.equal(badge.visibleToScouts, true);
-  assert.match(badge.label, /3 more days/);
-
-  const inAFewHours = new Date(NOW + 3 * 3600000).toISOString();
-  assert.match(consentBadge({ consentGraceUntil: inAFewHours }, NOW).label, /1 more day$/);
+test("an adult's own consent is shown as fine and visible", () => {
+  assert.deepEqual(
+    consentBadge({ consentStatus: 'Recorded', consentType: 'Self', assentStatus: 'NotRequired' }),
+    { label: 'Athlete consent recorded', tone: 'ok', visibleToScouts: true },
+  );
 });
 
-test('an expired or missing grace period means hidden from scouts', () => {
-  for (const athlete of [
-    { consentStatus: null, consentGraceUntil: new Date(NOW - 1000).toISOString() },
-    { consentStatus: 'Missing' },
-    {},
-  ]) {
-    assert.deepEqual(consentBadge(athlete, NOW), { label: 'Hidden from scouts · consent needed', tone: 'bad', visibleToScouts: false });
+test("a guardian's consent without the player's assent keeps the athlete hidden", () => {
+  assert.deepEqual(
+    consentBadge({ consentStatus: 'Recorded', consentType: 'Guardian', assentStatus: 'Missing' }),
+    { label: 'Hidden from scouts · player assent needed', tone: 'bad', visibleToScouts: false },
+  );
+  assert.equal(consentBadge({ consentStatus: 'Recorded' }).visibleToScouts, false); // older rows with no assent decision
+});
+
+test('missing consent means hidden from scouts; there is no grace period', () => {
+  for (const athlete of [{ consentStatus: 'Missing' }, { consentStatus: null }, {}, { consentStatus: 'Missing', assentStatus: 'Recorded' }]) {
+    assert.deepEqual(consentBadge(athlete), { label: 'Hidden from scouts · consent needed', tone: 'bad', visibleToScouts: false });
   }
 });
 
-test('recorded consent wins over any leftover grace date', () => {
-  const badge = consentBadge({ consentStatus: 'Recorded', consentGraceUntil: new Date(NOW + 86400000).toISOString() }, NOW);
-  assert.equal(badge.tone, 'ok');
+test('the 18 line follows birthdays, and an unusable date counts as a minor', () => {
+  const now = new Date(2026, 9, 29);
+  assert.equal(isMinorDob('2008-10-29', now), false); // turns 18 today
+  assert.equal(isMinorDob('2008-10-30', now), true);
+  assert.equal(isMinorDob('1999-01-01', now), false);
+  assert.equal(isMinorDob('', now), true);
+  assert.equal(isMinorDob('2008-0', now), true);
 });

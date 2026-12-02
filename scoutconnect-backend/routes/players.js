@@ -30,7 +30,7 @@ router.get('/players', authenticateToken, requireApprovedScout, limitScoutSearch
 
   try {
     const playerWhere = {};
-    const conditions = [scouts.visibleToScoutsWhere(now)]; // only athletes with consent on record (or still in the grace period)
+    const conditions = [scouts.visibleToScoutsWhere(now)]; // only athletes with consent (and, for minors, assent) on record
 
     const search = normaliseName(req.query.search);
     if (search) playerWhere.name = { [Op.iLike]: `%${escapeLike(search)}%` };

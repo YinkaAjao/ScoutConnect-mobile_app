@@ -1,12 +1,14 @@
 // src/lib/consent.ts
 // Pure helper (no React Native imports) so it can be unit-tested with plain Node.
+import { ageFromDob } from './age.ts';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+export const ADULT_AGE = 18;
 
 export interface ConsentFields {
   consentStatus?: string | null;
+  consentType?: string | null; // 'Self' (an adult) | 'Guardian' (under 18)
   consentGuardian?: string | null;
-  consentGraceUntil?: string | null;
+  assentStatus?: string | null; // 'Recorded' | 'NotRequired' | 'Missing'
 }
 
 export type ConsentTone = 'ok' | 'warn' | 'bad';
@@ -18,21 +20,31 @@ export interface ConsentBadge {
 }
 
 /**
- * What a coach should see about an athlete's guardian consent. Mirrors the server rule: scouts see an athlete only
- * with consent recorded, or while the one-off grace period for older records is still running.
+ * True when the athlete is under 18, so needs a guardian's consent AND their own assent.
+ * A missing or unusable date counts as a minor: the safer assumption.
  */
-export const consentBadge = (athlete: ConsentFields, now: number = Date.now()): ConsentBadge => {
-  if (athlete.consentStatus === 'Recorded') return { label: 'Guardian consent recorded', tone: 'ok', visibleToScouts: true };
+export const isMinorDob = (dob: string | null | undefined, now: Date = new Date()): boolean => {
+  const age = ageFromDob(dob, now);
+  return age === null ? true : age < ADULT_AGE;
+};
 
-  const graceEnds = athlete.consentGraceUntil ? new Date(athlete.consentGraceUntil).getTime() : 0;
-  if (graceEnds > now) {
-    const days = Math.max(1, Math.ceil((graceEnds - now) / DAY_MS));
+/**
+ * What a coach should see about an athlete's consent. Mirrors the server rule: scouts see an athlete only when consent is
+ * on record (their own if they are an adult, a guardian's if not) and, for a minor, their own assent too.
+ * There is no grace period: anything else is hidden.
+ */
+export const consentBadge = (athlete: ConsentFields): ConsentBadge => {
+  const assentOk = athlete.assentStatus === 'Recorded' || athlete.assentStatus === 'NotRequired';
+
+  if (athlete.consentStatus === 'Recorded' && assentOk) {
     return {
-      label: `Consent needed · visible to scouts for ${days} more day${days === 1 ? '' : 's'}`,
-      tone: 'warn',
+      label: athlete.consentType === 'Self' ? 'Athlete consent recorded' : 'Guardian consent and player assent recorded',
+      tone: 'ok',
       visibleToScouts: true,
     };
   }
-
+  if (athlete.consentStatus === 'Recorded') {
+    return { label: 'Hidden from scouts · player assent needed', tone: 'bad', visibleToScouts: false };
+  }
   return { label: 'Hidden from scouts · consent needed', tone: 'bad', visibleToScouts: false };
 };

@@ -71,9 +71,11 @@ interface Player {
   name: string;
   position: string;
   dateOfBirth: string;
+  version?: number;
   consentStatus?: string | null;
+  consentType?: string | null;
   consentGuardian?: string | null;
-  consentGraceUntil?: string | null;
+  assentStatus?: string | null;
   profilePhoto?: string; // the stored file path; not displayable on its own
   photoUrl?: string | null; // short-lived signed link from the server
   Club?: {

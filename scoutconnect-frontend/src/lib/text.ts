@@ -32,3 +32,21 @@ export const SKIP_REASONS: Record<string, string> = {
 };
 
 export const describeSkipReason = (reason: string): string => SKIP_REASONS[reason] ?? 'it was rejected';
+
+/** One edit that lost to a newer change from another device, as the server reports it after a sync. */
+export interface SyncConflict {
+  playerName?: string;
+  field: 'position' | 'photo' | string;
+  kept?: string | null;
+  discarded?: string | null;
+}
+
+/** Plain-English line for a sync conflict, so a replaced edit is never silent. */
+export const describeConflict = (conflict: SyncConflict): string => {
+  const who = conflict.playerName || 'An athlete';
+  if (conflict.field === 'position') {
+    const kept = conflict.kept ? ` (${conflict.kept})` : '';
+    return `${who}: your position change was replaced by a newer one made on another device${kept}.`;
+  }
+  return `${who}: your ${conflict.field} change was replaced by a newer one made on another device.`;
+};

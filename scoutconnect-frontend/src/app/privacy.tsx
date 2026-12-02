@@ -23,9 +23,9 @@ const SECTIONS: { title: string; body: string[] }[] = [
     ],
   },
   {
-    title: '3. Guardian consent comes first',
+    title: '3. Consent comes first',
     body: [
-      'Athletes are mostly minors. A player is hidden from scouts until a coach records guardian consent. Records that existed before this rule had a short grace period of 3 days so coaches could record consent.',
+      'Athletes are mostly minors. A player is hidden from scouts until a coach records consent: the athlete\'s own if they are 18 or over, or a parent or guardian\'s together with the player\'s own agreement if they are under 18. There is no grace period, and consent can be withdrawn at any time, which hides the player again straight away.',
       'In the app: the consent badge on each player in the coach roster. The server applies the same rule on every scout search.',
     ],
   },

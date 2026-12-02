@@ -7,7 +7,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import NetInfo from '@react-native-community/netinfo';
 import { apiFetch, ApiError } from '../../lib/api';
 import { uploadAthletePhoto } from '../../lib/storage';
-import { normaliseName, isValidDob, timeAgo, describeSkipReason } from '../../lib/text';
+import { getDeviceId } from '../../lib/device';
+import { normaliseName, isValidDob, timeAgo, describeSkipReason, describeConflict, type SyncConflict } from '../../lib/text';
 import { RATING_SCALE, averageRated, overallFromAverages, parseMeasure } from '../../lib/ratings';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
@@ -376,7 +377,7 @@ export default function CoachScreen() {
 
       const result = await apiFetch('/sync', {
         method: 'POST',
-        body: { records: readyRecords, matchStats, achievements },
+        body: { records: readyRecords, matchStats, achievements, deviceId: await getDeviceId() },
         onRetry: () => setSyncStatus({ state: 'waking' }),
       });
 
@@ -390,10 +391,21 @@ export default function CoachScreen() {
 
       const skipped: { type: 'records' | 'matchStats' | 'achievements'; id: number; reason: string }[] = result.skipped ?? [];
       const problems = skipped.length + photoFailures;
+      // Edits that lost to a newer change from another device. They are saved as evaluations either way, but the coach
+      // is told that a position or photo change was replaced, so nothing is overwritten silently.
+      const conflicts: SyncConflict[] = result.conflicts ?? [];
+      const conflictLines = conflicts.map((c) => `• ${describeConflict(c)}`);
 
       if (problems === 0) {
-        setSyncStatus({ state: 'ok', at: Date.now(), message: 'All records synced.' });
-        if (manual) Alert.alert('Sync Successful', 'Pitchside telemetry synced with the cloud database.');
+        setSyncStatus({
+          state: 'ok',
+          at: Date.now(),
+          message: conflicts.length
+            ? `All records synced. ${conflicts.length} change${conflicts.length === 1 ? ' was' : 's were'} replaced by newer edits from another device.`
+            : 'All records synced.',
+        });
+        if (conflicts.length) Alert.alert('Edits from two devices overlapped', `${conflictLines.join('\n')}\n\nAll evaluations were saved.`);
+        else if (manual) Alert.alert('Sync Successful', 'Pitchside telemetry synced with the cloud database.');
         return;
       }
 
@@ -407,6 +419,7 @@ export default function CoachScreen() {
         const lines = [
           ...skipped.map((s) => `• ${s.type === 'records' ? 'An evaluation' : s.type === 'matchStats' ? 'A match record' : 'An achievement'}: ${describeSkipReason(s.reason)}`),
           ...(photoFailures ? [`• ${photoFailures} evaluation photo${photoFailures === 1 ? '' : 's'} could not be uploaded (check your connection)`] : []),
+          ...conflictLines,
         ];
         const discardable = skipped.filter((s) => s.reason !== 'server_error');
         Alert.alert(

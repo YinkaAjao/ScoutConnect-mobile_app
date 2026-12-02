@@ -40,15 +40,25 @@ const Player = sequelize.define('Player', {
   position: { type: DataTypes.STRING, allowNull: false },
   profilePhoto: { type: DataTypes.STRING },
   highlightVideo: { type: DataTypes.STRING },
-  // Scouts only see an athlete once a guardian's consent is recorded. NULL = existed before this rule, covered by a grace period.
-  consentStatus: { type: DataTypes.STRING }, // 'Recorded' | 'Missing' | NULL (legacy)
+  // Scouts see an athlete only once consent is on record. Adults consent for themselves; under-18s need a guardian's
+  // consent AND their own assent. There is no grace period: anything not 'Recorded' is hidden from scouts.
+  consentStatus: { type: DataTypes.STRING }, // 'Recorded' | 'Missing'
+  consentType: { type: DataTypes.STRING }, // 'Self' (adult) | 'Guardian' (under 18)
   consentGuardian: { type: DataTypes.STRING },
   consentRecordedAt: { type: DataTypes.DATE },
   consentRecordedBy: { type: DataTypes.STRING },
-  consentGraceUntil: { type: DataTypes.DATE },
+  assentStatus: { type: DataTypes.STRING }, // 'Recorded' (under 18) | 'NotRequired' (adult) | 'Missing'
+  assentRecordedAt: { type: DataTypes.DATE },
+  // Concurrency. `version` goes up on every accepted change, so an edit made from stale data is rejected (409) rather than
+  // silently overwriting. `profileChangedAt/By` record the winning offline change to position/photo (see lib/athletes.js).
+  version: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
+  profileChangedAt: { type: DataTypes.DATE },
+  profileChangedBy: { type: DataTypes.STRING },
+  // Lower-cased name, so the unique index below treats "jean  PAUL" and "Jean Paul" as the same athlete.
+  nameKey: { type: DataTypes.STRING },
   scoutHidden: { type: DataTypes.BOOLEAN },
   scoutHiddenReason: { type: DataTypes.STRING }
-});
+}, { indexes: [{ unique: true, fields: ['currentClubId', 'nameKey', 'dateOfBirth'] }] });
 
 const Evaluation = sequelize.define('Evaluation', {
   id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
@@ -165,6 +175,24 @@ Club.hasMany(User, { foreignKey: 'clubId' });
 User.belongsTo(Club, { foreignKey: 'clubId' });
 Club.hasMany(Player, { foreignKey: 'currentClubId' });
 Player.belongsTo(Club, { foreignKey: 'currentClubId' });
+
+// One row per sync request from a coach's phone. This is the evidence for claims about offline reliability:
+// how many records arrived, how long the oldest waited on the device, and what the server did with each.
+const SyncLog = sequelize.define('SyncLog', {
+  id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
+  userId: { type: DataTypes.STRING },
+  clubId: { type: DataTypes.STRING },
+  deviceId: { type: DataTypes.STRING },
+  received: { type: DataTypes.INTEGER, defaultValue: 0 },
+  created: { type: DataTypes.INTEGER, defaultValue: 0 },
+  duplicates: { type: DataTypes.INTEGER, defaultValue: 0 },
+  skipped: { type: DataTypes.INTEGER, defaultValue: 0 },
+  conflicts: { type: DataTypes.INTEGER, defaultValue: 0 },
+  oldestQueuedAt: { type: DataTypes.DATE },
+  maxQueueSeconds: { type: DataTypes.INTEGER },
+  skippedReasons: { type: DataTypes.JSONB }
+});
+
 Player.hasMany(Evaluation, { foreignKey: 'playerId' });
 Evaluation.belongsTo(Player, { foreignKey: 'playerId' });
 Player.hasMany(MatchStat, { foreignKey: 'playerId' });
@@ -189,4 +217,4 @@ ContactRequest.belongsTo(User, { as: 'Scout', foreignKey: 'scoutId' });
 ContactRequest.belongsTo(Player, { foreignKey: 'playerId' });
 ContactRequest.belongsTo(Club, { foreignKey: 'clubId' });
 
-module.exports = { sequelize, DataTypes, User, Club, Player, Evaluation, MatchStat, Achievement, Shortlist, Flag, VerificationDocument, VerificationEvent, ScoutProfile, ContactRequest, ScoutAccessLog };
+module.exports = { sequelize, DataTypes, User, Club, Player, Evaluation, MatchStat, Achievement, Shortlist, Flag, VerificationDocument, VerificationEvent, ScoutProfile, ContactRequest, ScoutAccessLog, SyncLog };

@@ -14,7 +14,7 @@ router.post('/shortlist', authenticateToken, requireApprovedScout, async (req, r
   const notes = String(req.body.notes ?? '').trim().slice(0, 500);
   const scoutId = req.user.id;
   try {
-    const player = playerId ? await Player.findByPk(playerId, { attributes: ['id', 'consentStatus', 'consentGraceUntil'] }) : null;
+    const player = playerId ? await Player.findByPk(playerId, { attributes: ['id', 'consentStatus', 'assentStatus', 'scoutHidden'] }) : null;
     if (!player || !scouts.isVisibleToScouts(player)) return res.status(404).json({ error: 'That athlete is not available.' });
 
     const existing = await Shortlist.findOne({ where: { scoutId, playerId } });

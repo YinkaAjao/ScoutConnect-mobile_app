@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
 const {
   ORG_TYPES, publicName, ageFromDob, dobCutoffForUnder, isVisibleToScouts, visibleToScoutsWhere,
-  toScoutAthlete, validateAccreditation, backfillConsentGrace, contactCooldownEnds, pruneAccessLog, CONTACT_COOLDOWN_DAYS
+  toScoutAthlete, validateAccreditation, contactCooldownEnds, pruneAccessLog, CONTACT_COOLDOWN_DAYS
 } = require('../lib/scouts');
 const { scoutRequestEmail, scoutDecisionEmail, contactRequestEmail, contactResponseEmail } = require('../lib/emails');
 
@@ -39,19 +39,21 @@ test('the cutoff for 29 February in a non-leap target year falls back to the 28t
   assert.equal(dobCutoffForUnder(16, new Date('2028-02-29T00:00:00Z')), '2012-02-29'); // 2012 is a leap year
 });
 
-test('consent visibility: recorded consent, or a grace period that has not ended', () => {
-  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded' }, NOW), true);
-  assert.equal(isVisibleToScouts({ consentStatus: 'Missing' }, NOW), false);
-  assert.equal(isVisibleToScouts({ consentStatus: null, consentGraceUntil: new Date('2026-10-30T00:00:00Z') }, NOW), true);
-  assert.equal(isVisibleToScouts({ consentStatus: null, consentGraceUntil: new Date('2026-10-28T00:00:00Z') }, NOW), false);
-  assert.equal(isVisibleToScouts({ consentStatus: null }, NOW), false);
-  assert.equal(isVisibleToScouts({ consentStatus: 'Missing', consentGraceUntil: new Date('2027-01-01') }, NOW), true); // grace still applies
+test('consent visibility: consent AND (for minors) assent must be on record; there is no grace period', () => {
+  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded', assentStatus: 'Recorded' }), true); // a minor, both given
+  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded', assentStatus: 'NotRequired' }), true); // an adult's own consent
+  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded', assentStatus: 'Missing' }), false); // guardian said yes, child has not
+  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded' }), false); // older rows with no assent decision
+  assert.equal(isVisibleToScouts({ consentStatus: 'Missing', assentStatus: 'Recorded' }), false);
+  assert.equal(isVisibleToScouts({ consentStatus: null }), false);
+  assert.equal(isVisibleToScouts({ consentStatus: 'Missing', consentGraceUntil: new Date('2099-01-01') }), false); // a leftover grace date does nothing
 });
 
 test('the database condition mirrors the same rule', () => {
-  assert.deepEqual(visibleToScoutsWhere(NOW), {
+  assert.deepEqual(visibleToScoutsWhere(), {
     [Op.and]: [
-      { [Op.or]: [{ consentStatus: 'Recorded' }, { consentGraceUntil: { [Op.gt]: NOW } }] },
+      { consentStatus: 'Recorded' },
+      { assentStatus: { [Op.in]: ['Recorded', 'NotRequired'] } },
       { [Op.or]: [{ scoutHidden: false }, { scoutHidden: null }] },
     ],
   });
@@ -151,15 +153,6 @@ test('accreditation needs an organisation, a valid type and at least one documen
   assert.equal(validateAccreditation({ organisation: 'X', orgType: ORG_TYPES[0], documents: docs('u1') }, 'u1').licenceNumber, null);
 });
 
-test('the consent grace period only touches legacy athletes and lasts three days', async () => {
-  let call;
-  const Player = { update: async (values, options) => { call = { values, options }; return [7]; } };
-  const count = await backfillConsentGrace(Player, { now: NOW });
-  assert.equal(count, 7);
-  assert.deepEqual(call.options.where, { consentStatus: null, consentGraceUntil: null });
-  assert.equal(call.values.consentGraceUntil.toISOString(), '2026-11-01T12:00:00.000Z');
-});
-
 test('scout and contact emails say the right thing and never expose more than intended', () => {
   const admin = scoutRequestEmail({ scout: { username: 'Aline', email: 'a@x.co' }, profile: { organisation: 'Kigali Scouts', orgType: 'Agent', licenceNumber: 'L1' }, documentCount: 2 });
   assert.match(admin.subject, /Aline/);
@@ -188,10 +181,10 @@ test('the photo comes only from the signed link the server supplies', () => {
 });
 
 test('an administrator can hide an athlete from scouts, whatever their consent says', () => {
-  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded', scoutHidden: true }, NOW), false);
-  assert.equal(isVisibleToScouts({ consentStatus: null, consentGraceUntil: new Date('2026-12-01'), scoutHidden: true }, NOW), false);
-  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded', scoutHidden: false }, NOW), true);
-  assert.equal(isVisibleToScouts({ consentStatus: 'Recorded', scoutHidden: null }, NOW), true);
+  const consented = { consentStatus: 'Recorded', assentStatus: 'Recorded' };
+  assert.equal(isVisibleToScouts({ ...consented, scoutHidden: true }), false);
+  assert.equal(isVisibleToScouts({ ...consented, scoutHidden: false }), true);
+  assert.equal(isVisibleToScouts({ ...consented, scoutHidden: null }), true);
 });
 
 test('after a decline the scout must wait 30 days, counted from the answer', () => {

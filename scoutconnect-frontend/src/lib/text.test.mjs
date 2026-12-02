@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normaliseName, isValidDob, newClientId, timeAgo, describeSkipReason } from './text.ts';
+import { normaliseName, isValidDob, newClientId, timeAgo, describeSkipReason, describeConflict } from './text.ts';
 
 test('normaliseName collapses whitespace and trims', () => {
   assert.equal(normaliseName('  Jean   Paul '), 'Jean Paul');
@@ -32,4 +32,12 @@ test('timeAgo buckets', () => {
 test('describeSkipReason falls back for unknown reasons', () => {
   assert.match(describeSkipReason('athlete_removed'), /removed/);
   assert.equal(describeSkipReason('???'), 'it was rejected');
+});
+
+test('describeConflict says which athlete, what was replaced and what the server kept', () => {
+  assert.equal(
+    describeConflict({ playerName: 'Jean Paul', field: 'position', kept: 'Midfielder', discarded: 'Defender' }),
+    'Jean Paul: your position change was replaced by a newer one made on another device (Midfielder).',
+  );
+  assert.match(describeConflict({ field: 'photo' }), /^An athlete: your photo change was replaced/);
 });
